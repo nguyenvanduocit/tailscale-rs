@@ -178,6 +178,13 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         break;
                     }
+                    // Windows reports an ICMP port unreachable for an earlier send as
+                    // WSAECONNRESET (10054) on a later receive. The socket stays usable, and
+                    // returning the error would end this stream and stop the direct transport.
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                        tracing::debug!(error = %e, "udp peer refused an earlier send");
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
 
@@ -399,5 +406,45 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 panic!()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A send to a closed port must not end the receive stream: Windows reports the resulting
+    /// ICMP port unreachable as WSAECONNRESET on the next receive.
+    #[tokio::test]
+    async fn receive_survives_a_refused_send() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let closed = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut rx = udp_rx(sock.clone()).boxed();
+
+        sock.send_to(b"nobody", closed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"hello", sock.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let UdpRx(batch) = rx.next().await.expect("receive stream ended");
+                let batch = batch.expect("receive failed");
+                if let Some(pkts) = batch.get(&peer.local_addr().unwrap()) {
+                    return pkts[0].as_ref().to_vec();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, b"hello");
     }
 }
