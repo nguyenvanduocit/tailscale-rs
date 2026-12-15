@@ -308,6 +308,15 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Every peer of this node, once the first peer update from control has arrived.
+    pub async fn peers(&self) -> Result<Vec<NodeInfo>, Error> {
+        self.runtime
+            .ask(ts_runtime::peer_tracker::AllPeers)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Look up a peer by ip.
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime
