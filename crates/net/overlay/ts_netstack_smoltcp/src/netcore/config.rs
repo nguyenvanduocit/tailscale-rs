@@ -19,6 +19,11 @@ pub struct Config {
 
     /// The default size of buffer allocated for each TCP socket created.
     pub tcp_buffer_size: usize,
+    /// The shortest retransmission timeout of each TCP socket created.
+    ///
+    /// On a link that loses packets (Wi-Fi), this floor rather than the RTT estimate decides how
+    /// long a lost segment stalls the connection. Keep it well above the peer's delayed-ACK timer.
+    pub tcp_min_rto: core::time::Duration,
 
     /// The default size of buffer allocated for each raw socket.
     pub raw_buffer_size: usize,
@@ -39,6 +44,7 @@ impl Default for Config {
             udp_message_count: 32,
 
             tcp_buffer_size: 1024 * 16,
+            tcp_min_rto: core::time::Duration::from_secs(1),
 
             raw_buffer_size: 1024 * 4,
             raw_message_count: 32,
