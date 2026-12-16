@@ -117,7 +117,11 @@ impl kameo::Actor for Runtime {
             (
                 env.clone(),
                 netstack::netcore::Config {
-                    tcp_buffer_size: 64 * 1024,
+                    // Over Wi-Fi (~0.1% loss), a 1s RTO floor stalls a connection on every lost
+                    // segment, which forced a small window. A 200ms floor lets a 256 KiB window
+                    // run without stalls: +66% upload, +56% download, measured over a LAN tailnet.
+                    tcp_buffer_size: 256 * 1024,
+                    tcp_min_rto: core::time::Duration::from_millis(200),
                     command_channel_capacity: Some(128),
                     ..Default::default()
                 },

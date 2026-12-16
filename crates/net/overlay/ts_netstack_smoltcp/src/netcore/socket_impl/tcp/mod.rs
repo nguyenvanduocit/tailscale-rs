@@ -9,8 +9,14 @@ mod stream;
 
 pub use listener::{ListenerHandle, TcpListenerState};
 
-impl netcore::Netstack {
-    fn tcp_buffer(&self) -> tcp::SocketBuffer<'static> {
-        tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size])
-    }
+/// A new TCP socket with the configured buffer size and retransmission timeout floor.
+///
+/// Takes the config rather than the netstack so callers can hold other netstack fields mutably.
+fn tcp_socket(config: &netcore::Config) -> tcp::Socket<'static> {
+    let mut sock = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; config.tcp_buffer_size]),
+        tcp::SocketBuffer::new(vec![0; config.tcp_buffer_size]),
+    );
+    sock.set_min_rto(config.tcp_min_rto.into());
+    sock
 }
