@@ -338,16 +338,23 @@ impl ControlRunner {
             return;
         };
 
-        self.with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
-            )
-            .await
-        })
-        .await
-        .unwrap();
+        let result = self
+            .with_map_request(false, async |req| {
+                send_map_request(
+                    req,
+                    &self.params.config.server_url.join("machine/map").unwrap(),
+                    conn,
+                )
+                .await
+            })
+            .await;
+
+        // A lost network fails this request. The next endpoint or DERP latency change sends a
+        // fresh one, and the map stream, which fails with the same connection, restarts this
+        // actor to register again.
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "sending map update request");
+        }
     }
 }
 
