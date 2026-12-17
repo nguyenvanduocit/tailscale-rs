@@ -351,11 +351,11 @@ impl DataPlane {
         }
 
         if let Some(to_peers) = to_peers {
-            write_to_underlay(&core, to_peers).await;
+            write_to_underlay(&mut core, to_peers);
         }
 
         if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
+            write_to_overlay(&mut core, to_local);
         }
     }
 
@@ -370,21 +370,31 @@ impl DataPlane {
     }
 }
 
-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
+// A transport whose receiver is gone (its owner stopped) never comes back under the same id, so
+// it's forgotten: its packets are dropped like those for any unknown transport, with one warning.
+
+fn write_to_overlay(slf: &mut CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            queue.send(packets).unwrap();
+
+            if queue.send(packets).is_err() {
+                tracing::warn!(overlay_id = ?id, "overlay transport closed, dropping its packets");
+                slf.overlay_transports.remove(&id);
+            }
         }
     }
 }
 
-async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::Result) {
+fn write_to_underlay(slf: &mut CoreState, packets: underlay_router::outbound::Result) {
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((endpoint, packets)).unwrap();
+        if let Some(queue) = slf.underlay_transports.get(&tid)
+            && queue.send((endpoint, packets)).is_err()
+        {
+            tracing::warn!(underlay_id = ?tid, "underlay transport closed, dropping its packets");
+            slf.underlay_transports.remove(&tid);
         }
     }
 }
