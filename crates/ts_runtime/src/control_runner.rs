@@ -1,5 +1,11 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use futures::StreamExt;
 use kameo::{
@@ -85,6 +91,17 @@ pub struct Params {
 
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
+
+    /// Control dials that failed in a row, shared by every restart of this actor.
+    pub(crate) dial_failures: Arc<AtomicU32>,
+}
+
+/// How long a failed dial waits before the actor stops and its supervisor restarts it: 2s,
+/// doubling per failure in a row, up to 30s. Without it an offline machine burns the
+/// supervisor's restart limit (5 in 5s) in milliseconds and the runtime never reaches control
+/// again; with it at most 3 restarts land inside any 5s window.
+fn dial_backoff(failures: u32) -> Duration {
+    Duration::from_secs((2u64 << failures.min(4)).min(30))
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("control");
@@ -109,7 +126,7 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let client = params
+        let dialed = params
             .env
             .ask::<DialerActor, _>(
                 None,
@@ -118,7 +135,19 @@ impl kameo::Actor for ControlRunner {
                 },
                 true,
             )
-            .await?;
+            .await;
+        let client = match dialed {
+            Ok(client) => {
+                params.dial_failures.store(0, Ordering::Relaxed);
+                client
+            }
+            Err(e) => {
+                let wait = dial_backoff(params.dial_failures.fetch_add(1, Ordering::Relaxed));
+                tracing::warn!(error = %e, retry_in = ?wait, "control server unreachable");
+                tokio::time::sleep(wait).await;
+                return Err(e.into());
+            }
+        };
 
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
