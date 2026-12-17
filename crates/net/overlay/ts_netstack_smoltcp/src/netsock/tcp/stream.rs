@@ -203,11 +203,12 @@ impl TcpStream {
 
                 Some(x) => {
                     let poll_result = x.as_mut().poll(cx);
-                    let ret = core::task::ready!(poll_result)?;
-
-                    buf[..ret.len()].copy_from_slice(&ret);
+                    let ret = core::task::ready!(poll_result);
 
                     self.read_fut.take();
+
+                    let ret = ret?;
+                    buf[..ret.len()].copy_from_slice(&ret);
 
                     break core::task::Poll::Ready(Ok(ret.len()));
                 }
@@ -243,9 +244,11 @@ impl TcpStream {
 
                 Some(x) => {
                     let poll_result = x.as_mut().poll(cx);
-                    let ret = core::task::ready!(poll_result)?;
+                    let ret = core::task::ready!(poll_result);
 
                     self.write_fut.take();
+
+                    let ret = ret?;
 
                     break core::task::Poll::Ready(Ok(ret));
                 }
