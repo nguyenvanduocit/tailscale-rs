@@ -68,12 +68,6 @@ impl Uniderp {
     }
 }
 
-async fn start_runner(mut runner: Runner) {
-    if let Err(e) = runner.run().await {
-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
-    }
-}
-
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("uniderp");
 
 impl kameo::Actor for Uniderp {
@@ -108,7 +102,7 @@ impl kameo::Actor for Uniderp {
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
         };
 
-        let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
+        let task = Task::spawn_link(&slf, runner.clone().run().boxed()).await;
 
         args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
@@ -193,7 +187,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
 
                         self.task = Task::spawn_link(
                             ctx.actor_ref(),
-                            start_runner(self.runner_state.clone()).boxed(),
+                            self.runner_state.clone().run().boxed(),
                         )
                         .await;
                     }
@@ -206,6 +200,11 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
             _ => {}
         }
     }
+}
+
+enum Activity {
+    Home,
+    Packet(DynEndpoint, Vec<PacketMut>),
 }
 
 #[derive(Clone)]
@@ -223,21 +222,49 @@ impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
-    async fn run(&mut self) -> Result<(), ts_derp::Error> {
-        loop {
-            let pending = self.wait_for_activity().await;
-            let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+    async fn run(mut self) {
+        // A normal task exit leaves the region registered without a transport.
+        // Retry here so map updates can still cancel the single linked task.
+        let mut delay = Duration::from_secs(1);
+        while let Some(activity) = self.wait_for_activity().await {
+            let error = match self.connect(activity).await {
+                Ok(transport) => {
+                    let connected = Instant::now();
+                    let result = self.run_transport(transport).await;
+                    if connected.elapsed() >= Self::INACTIVITY_TIMEOUT {
+                        delay = Duration::from_secs(1);
+                    }
+                    match result {
+                        Ok(()) => continue,
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            };
+
+            tracing::warn!(%error, ?delay, "retrying derp connection after backoff");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(30));
         }
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+    async fn wait_for_activity(&mut self) -> Option<Activity> {
         tracing::trace!("waiting for packet activity or for this to become home derp");
 
         let mut from_dataplane = self.from_dataplane.lock().await;
 
-        while !*self.home_derp_rx.borrow_and_update() {
+        loop {
+            if from_dataplane.is_closed()
+                || self.to_dataplane.is_closed()
+                || self.home_derp_rx.has_changed().is_err()
+            {
+                return None;
+            }
+            if *self.home_derp_rx.borrow_and_update() {
+                return Some(Activity::Home);
+            }
+
             tokio::select! {
                 _ = self.home_derp_rx.changed() => {
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
@@ -245,24 +272,22 @@ impl Runner {
 
                 from_net = from_dataplane.recv() => {
                     tracing::trace!("received packet to send");
-                    return from_net;
+                    return from_net.map(|(ep, packets)| Activity::Packet(ep, packets));
                 }
             }
         }
-
-        None
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
     async fn connect(
         &self,
-        pending: Option<(DynEndpoint, Vec<PacketMut>)>,
+        activity: Activity,
     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
         let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
 
-        if let Some((info, pending)) = pending {
+        if let Activity::Packet(info, pending) = activity {
             tracing::trace!("sending queued packet");
             transport.send([(info, pending)]).await?;
         }
@@ -296,7 +321,7 @@ impl Runner {
 
                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
                             tracing::error!(parent: &span, "underlay receive channel closed");
-                            break;
+                            return Ok(());
                         };
                     }
                 },
