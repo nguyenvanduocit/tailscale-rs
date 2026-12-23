@@ -19,7 +19,7 @@ use ts_packet::PacketMut;
 use ts_transport::{BatchRecvIter, DynEndpoint, UnderlayTransport, UnderlayTransportId};
 
 use crate::{
-    Task,
+    NetworkChanged, Task,
     dataplane::{DataplaneActor, NewUnderlayTransport},
     derp_latency,
     env::Env,
@@ -51,6 +51,9 @@ pub struct Uniderp {
 
     home_derp_tx: watch::Sender<bool>,
 
+    /// Bumped on [`NetworkChanged`]; the runner closes its relay link when it sees a new value.
+    reset_tx: watch::Sender<u64>,
+
     env: Env,
 }
 
@@ -78,6 +81,8 @@ impl kameo::Actor for Uniderp {
         args.env.subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
 
         let (home_derp_tx, home_derp_rx) = watch::channel(false);
+        let (reset_tx, reset_rx) = watch::channel(0u64);
+        args.env.subscribe::<NetworkChanged>(&slf).await?;
 
         let (transport_id, from_dataplane, to_dataplane) = args
             .env
@@ -97,6 +102,7 @@ impl kameo::Actor for Uniderp {
             region: args.region,
             transport_id,
             home_derp_rx,
+            reset_rx,
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
@@ -114,6 +120,7 @@ impl kameo::Actor for Uniderp {
             runner_state: runner,
             transport_id,
             home_derp_tx,
+            reset_tx,
             task,
             env: args.env,
         })
@@ -132,6 +139,14 @@ impl kameo::Actor for Uniderp {
             .await?;
 
         Ok(())
+    }
+}
+
+impl Message<NetworkChanged> for Uniderp {
+    type Reply = ();
+
+    async fn handle(&mut self, _: NetworkChanged, _: &mut Context<Self, Self::Reply>) {
+        self.reset_tx.send_modify(|generation| *generation += 1);
     }
 }
 
@@ -213,6 +228,7 @@ struct Runner {
     region: DerpRegion,
     transport_id: UnderlayTransportId,
     home_derp_rx: watch::Receiver<bool>,
+    reset_rx: watch::Receiver<u64>,
     to_dataplane: Tx<FromUnderlay>,
     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
     keys: NodeKeyPair,
@@ -302,6 +318,8 @@ impl Runner {
     ) -> Result<(), ts_derp::Error> {
         let mut last_activity = Instant::now();
         let mut from_dataplane = self.from_dataplane.lock().await;
+        // A change announced before this link was dialed does not concern it.
+        self.reset_rx.borrow_and_update();
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -348,6 +366,11 @@ impl Runner {
 
                 _ = self.home_derp_rx.changed() => {
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
+                },
+
+                _ = self.reset_rx.changed() => {
+                    tracing::debug!(parent: &span, "network changed, closing derp conn to redial");
+                    return Ok(());
                 },
             }
         }

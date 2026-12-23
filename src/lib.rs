@@ -370,6 +370,17 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Tells the node the network may have changed: an interface came or went, or the app returned
+    /// from the background. Every relay link is closed and redialed at once, instead of waiting for
+    /// a dead one to time out.
+    pub async fn network_changed(&self) -> Result<(), Error> {
+        self.runtime()?
+            .ask(ts_runtime::NetworkChanged)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Attempt to gracefully shut down this device's runtime.
     ///
     /// If this device is unique, the device will be shut down. If there are other references
