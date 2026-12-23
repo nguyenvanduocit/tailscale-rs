@@ -158,6 +158,24 @@ impl kameo::Actor for Runtime {
     }
 }
 
+/// The network may have changed: an interface came or went, or the app returned from the
+/// background. Every relay link is closed and redialed instead of waiting for a dead one to
+/// time out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetworkChanged;
+
+impl kameo::message::Message<NetworkChanged> for Runtime {
+    type Reply = Result<(), Error>;
+
+    async fn handle(
+        &mut self,
+        msg: NetworkChanged,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Result<(), Error> {
+        self.env.publish_noretain(msg).await
+    }
+}
+
 macro_rules! forward {
     ($actor:ty, $($msg:ty),* $(,)?) => {
         $(

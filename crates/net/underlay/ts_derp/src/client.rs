@@ -1,4 +1,5 @@
 use core::fmt;
+use std::time::Duration;
 
 use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
@@ -22,6 +23,11 @@ type DefaultIo = ts_http_util::Upgraded;
 
 /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
 pub type DefaultClient = Client<DefaultIo>;
+
+/// The longest a connection may go without a frame from the server, which sends a KeepAlive every
+/// 60 s. A TCP link that died while the device slept or its address changed would otherwise stay
+/// "open" until a write times out, minutes later.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Single-region DERP client.
 pub struct Client<Io> {
@@ -167,7 +173,15 @@ where
         loop {
             let frame = {
                 let mut r = self.read_conn.lock().await;
-                r.next().await.ok_or_else(|| {
+                let next = tokio::time::timeout(READ_TIMEOUT, r.next())
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "no frame from the derp server within the read timeout",
+                        )
+                    })?;
+                next.ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
                 })??
             };
@@ -178,8 +192,7 @@ where
                 // TODO (dylan): handle other data message types (ForwardPacket, etc)
                 #[allow(deprecated)]
                 FrameType::KeepAlive => {
-                    // TODO (dylan): do we need to do anything on KeepAlive other than reset a timer?
-                    // TODO (dylan): handle KeepAlive timer
+                    // Arriving at all is what matters: it restarts `READ_TIMEOUT` above.
                     tracing::trace!("received KeepAlive frame");
                 }
                 FrameType::Ping => {
