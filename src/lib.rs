@@ -212,6 +212,10 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?;
 
+        rt.ask(ts_runtime::ControlConnected)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
         let (channel,) = rt
             .ask(ts_runtime::GetChannel)
             .await
