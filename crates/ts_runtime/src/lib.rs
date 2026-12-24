@@ -4,7 +4,7 @@ extern crate ts_netstack_smoltcp as netstack;
 
 use std::sync::Arc;
 
-use kameo::message::Context;
+use kameo::{message::Context, reply::DelegatedReply};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -149,12 +149,30 @@ impl kameo::Actor for Runtime {
         .spawn()
         .await;
 
-        // Actors we forward messages for:
-        env.wait::<ControlRunner>(None).await?;
+        // Actors we forward messages for. `ControlRunner` is not waited for here: it starts only
+        // once control answers, and this actor restarts it after a failed dial only when its own
+        // start is over. Callers wait for it with `ControlConnected`.
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
 
         Ok(Self { env })
+    }
+}
+
+/// Replies once the control server has been reached. Pending for as long as it cannot be.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlConnected;
+
+impl kameo::message::Message<ControlConnected> for Runtime {
+    type Reply = DelegatedReply<Result<(), Error>>;
+
+    async fn handle(
+        &mut self,
+        _msg: ControlConnected,
+        ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let env = self.env.clone();
+        ctx.spawn(async move { env.wait::<ControlRunner>(None).await })
     }
 }
 
