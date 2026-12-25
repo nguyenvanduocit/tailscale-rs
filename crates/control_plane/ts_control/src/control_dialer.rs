@@ -1,5 +1,5 @@
 use core::fmt::{Debug, Formatter};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -12,6 +12,10 @@ use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
 use crate::{DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation};
+
+/// The longest a whole connection to control may take: TCP, TLS, the key fetch and the handshakes.
+/// Only TCP has a limit of its own.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Manages state for control dial plan and handles selection of successive dial candidates.
 pub struct ControlDialer {
@@ -198,19 +202,24 @@ impl ControlDialer {
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        let conn = next.dial(host, port).await.map_err(|e| {
-            tracing::error!(error = %e, %url, %host, port, "dialing tcp");
-            Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
-        })?;
+        let connect = async {
+            let conn = next.dial(host, port).await.map_err(|e| {
+                tracing::error!(error = %e, %url, %host, port, "dialing tcp");
+                Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
+            })?;
 
-        tracing::debug!(
-            remote_endpoint = ?conn.peer_addr(),
-            "tcp connection to control"
-        );
+            tracing::debug!(
+                remote_endpoint = ?conn.peer_addr(),
+                "tcp connection to control"
+            );
 
-        let client = complete_connection(url, machine_keys, conn).await?;
+            complete_connection(url, machine_keys, conn).await
+        };
 
-        Ok(client)
+        connect.timeout(CONNECT_TIMEOUT).await.unwrap_or_else(|_| {
+            tracing::error!(limit = ?CONNECT_TIMEOUT, "connecting to control took too long");
+            Err(Error::NetworkError(Operation::ConnectToControlServer))
+        })
     }
 }
 

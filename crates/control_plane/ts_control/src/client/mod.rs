@@ -1,6 +1,9 @@
 //! Functionality for connecting to and communicating with the Tailscale control server.
 
+use core::time::Duration;
+
 use futures_util::Stream;
+use tokio_util::future::FutureExt;
 use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
@@ -18,6 +21,20 @@ pub use connect::{
 pub use map_stream::{FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request};
 pub use ping::handle_ping;
 pub use register::{RegistrationError, register};
+
+/// The longest control may take to answer a request. A connection that died without a close or a
+/// reset never fails a request by itself.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait for the answer to a request, for at most [`REQUEST_TIMEOUT`].
+async fn answered<T>(
+    request: impl Future<Output = Result<T, ts_http_util::Error>>,
+) -> Result<T, ts_http_util::Error> {
+    request
+        .timeout(REQUEST_TIMEOUT)
+        .await
+        .unwrap_or(Err(ts_http_util::Error::Io))
+}
 
 /// Type of the underlying http2 connection to the control server.
 pub type HttpConn = Http2<BytesBody>;

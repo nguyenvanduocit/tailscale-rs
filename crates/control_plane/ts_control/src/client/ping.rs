@@ -124,9 +124,9 @@ pub async fn handle_ping(
 
         let ping_response_url = control_url.join(ping_request.url.path())?;
         tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
-        let response = http2_client
-            .post(&ping_response_url, None, c2n_response.into())
-            .await?;
+        let response =
+            super::answered(http2_client.post(&ping_response_url, None, c2n_response.into()))
+                .await?;
         if !response.status().is_success() {
             tracing::error!(status = %response.status(), "responding to c2n ping");
         } else {

@@ -43,6 +43,9 @@ tracing.workspace = true
 url = { workspace = true, features = ["serde", "std"] }
 zerocopy.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [features]
 # Allow derp connections to be made without verifying TLS certs. Only for use in tests.
 insecure-derp = ["ts_derp/insecure-for-tests"]
