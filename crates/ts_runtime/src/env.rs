@@ -67,6 +67,18 @@ impl Env {
         Ok(())
     }
 
+    pub async fn unsubscribe<M>(&self, slf: &ActorRef<impl Message<M>>) -> Result<(), Error>
+    where
+        M: Clone + Send + 'static,
+    {
+        self.bus
+            .tell(crate::retained_bus::Unregister::<M>::new(slf.id()))
+            .await
+            .with_actor_info(&self.bus)?;
+
+        Ok(())
+    }
+
     pub async fn publish<M>(&self, msg: M) -> Result<(), Error>
     where
         M: Clone + Send + 'static,

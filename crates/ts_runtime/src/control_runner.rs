@@ -126,6 +126,11 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        // This actor reads no message until it reaches control, which can take hours, and the bus
+        // waits for every subscriber. A subscription left by the start before this one would fill
+        // the mailbox, stop the bus, and with it this start, which subscribes again below.
+        params.env.unsubscribe::<direct::NewEndpoints>(&slf).await?;
+
         let dialed = params
             .env
             .ask::<DialerActor, _>(
@@ -608,5 +613,69 @@ impl DialerActor {
     #[message]
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use kameo::actor::Spawn;
+
+    use super::*;
+
+    /// A runner that lost control reads nothing until it reaches it again. It must not hold up the
+    /// bus meanwhile: the bus waits for each subscriber, and the runner needs the bus to start.
+    #[tokio::test]
+    async fn bus_runs_while_control_is_unreachable() {
+        #[derive(Clone)]
+        struct Probe;
+
+        #[derive(kameo::Actor)]
+        struct Listener(tokio::sync::mpsc::UnboundedSender<()>);
+
+        impl Message<Probe> for Listener {
+            type Reply = ();
+            async fn handle(&mut self, _: Probe, _: &mut Context<Self, ()>) {
+                self.0.send(()).unwrap();
+            }
+        }
+
+        let env = Env::new(ts_keys::NodeState::generate());
+        DialerActor::spawn(env.clone());
+        let config = ts_control::Config {
+            // Nothing listens on the discard port, so every dial fails.
+            server_url: "http://127.0.0.1:9".parse().unwrap(),
+            ..Default::default()
+        };
+
+        // As after a lost connection: subscribed by the start before this one.
+        let runner = ControlRunner::prepare();
+        env.subscribe::<direct::NewEndpoints>(runner.actor_ref())
+            .await
+            .unwrap();
+        let runner_ref = runner.actor_ref().clone();
+        runner.spawn(Params {
+            config,
+            auth_key: None,
+            env: env.clone(),
+            dial_failures: Arc::new(AtomicU32::new(4)),
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = Listener::spawn(Listener(tx));
+        env.subscribe::<Probe>(&listener).await.unwrap();
+
+        let publish = async {
+            for _ in 0..200 {
+                env.publish(direct::NewEndpoints(Arc::new([])))
+                    .await
+                    .unwrap();
+            }
+            env.publish_noretain(Probe).await.unwrap();
+            rx.recv().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), publish)
+            .await
+            .expect("the bus is stuck on the runner's full mailbox");
+        assert!(runner_ref.is_alive());
     }
 }
