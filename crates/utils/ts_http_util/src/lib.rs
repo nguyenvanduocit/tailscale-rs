@@ -1,6 +1,9 @@
 #![doc = include_str!("../README.md")]
 
+use std::{io, net::SocketAddr, time::Duration};
+
 use bytes::Bytes;
+use futures::future::select_ok;
 use http::header::{CONNECTION, UPGRADE};
 pub use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header::HOST,
@@ -123,12 +126,12 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
 }
 
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let conn = TcpStream::connect((
+    let conn = connect_host(
         url.host_str().ok_or(Error::InvalidInput)?,
         url.port_or_known_default()
             .ok_or(Error::InvalidInput)
             .inspect_err(|_err| tracing::error!("unknown url port"))?,
-    ))
+    )
     .await
     .map_err(|e| {
         tracing::error!(error = %e, %url, "dialing tcp");
@@ -158,4 +161,45 @@ async fn dial_tls(
 
             Error::Io
         })
+}
+
+/// How long an address may take before the next one is tried alongside it (RFC 8305).
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// Open a TCP connection to `host`, on whichever of its addresses answers first.
+///
+/// The addresses start one after another, IPv4 and IPv6 in turn, so one whose packets are dropped
+/// costs [`ATTEMPT_DELAY`] and not the minute or more of the system's TCP timeout.
+pub async fn connect_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    connect_first(tokio::net::lookup_host((host, port)).await?.collect()).await
+}
+
+async fn connect_first(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    let Some(first) = addrs.first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the host has no address",
+        ));
+    };
+
+    // The system lists the family it prefers first.
+    let prefers_v4 = first.is_ipv4();
+    let (preferred, other): (Vec<_>, Vec<_>) =
+        addrs.iter().partition(|a| a.is_ipv4() == prefers_v4);
+    let mut in_turn: Vec<(usize, SocketAddr)> = preferred
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| (2 * i, a))
+        .chain(other.into_iter().enumerate().map(|(i, a)| (2 * i + 1, a)))
+        .collect();
+    in_turn.sort_by_key(|(place, _)| *place);
+
+    let attempts = (0u32..).zip(in_turn).map(|(i, (_, addr))| {
+        Box::pin(async move {
+            tokio::time::sleep(ATTEMPT_DELAY * i).await;
+            TcpStream::connect(addr).await
+        })
+    });
+
+    select_ok(attempts).await.map(|(stream, _)| stream)
 }

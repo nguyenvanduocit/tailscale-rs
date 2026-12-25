@@ -16,14 +16,14 @@ ts_tls_util.workspace = true
 
 # Unconditionally required dependencies.
 bytes.workspace = true
-futures.workspace = true
+futures = { workspace = true, features = ["alloc"] }
 http.workspace = true
 httparse.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 url.workspace = true

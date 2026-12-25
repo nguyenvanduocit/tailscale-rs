@@ -84,7 +84,7 @@ impl Debug for ControlTcpDialer<'_> {
 impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
         match self {
-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
+            ControlTcpDialer::UseDns => ts_http_util::connect_host(host, port).await,
             ControlTcpDialer::Planned {
                 candidate,
                 attempted: used,
