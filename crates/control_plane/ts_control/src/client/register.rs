@@ -1,6 +1,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use tokio_util::future::FutureExt;
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{HostInfo, RegisterAuth, RegisterRequest, RegisterResponse};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
@@ -114,9 +115,38 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
 ///
 /// If the `followup` argument is present, the request blocks in a long-poll until the user
 /// authorizes the device using a browser. The url should have been produced by a previous call to
-/// `register` via [`RegistrationError::MachineNotAuthorized`].
+/// `register` via [`RegistrationError::MachineNotAuthorized`]. Any other request fails with
+/// [`RegistrationError::NetworkError`] when control does not answer in time.
 #[tracing::instrument(skip_all, fields(%control_url))]
 pub async fn register(
+    config: &crate::Config,
+    control_url: &Url,
+    auth_key: Option<&str>,
+    followup: Option<Url>,
+    node_keystate: &ts_keys::NodeState,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<(), RegistrationError> {
+    let waits_for_user = followup.is_some();
+    let request = send_register(
+        config,
+        control_url,
+        auth_key,
+        followup,
+        node_keystate,
+        http2_conn,
+    );
+
+    if waits_for_user {
+        return request.await;
+    }
+
+    request
+        .timeout(super::REQUEST_TIMEOUT)
+        .await
+        .unwrap_or(Err(RegistrationError::NetworkError))
+}
+
+async fn send_register(
     config: &crate::Config,
     control_url: &Url,
     auth_key: Option<&str>,

@@ -1,8 +1,10 @@
 use alloc::collections::BTreeMap;
+use core::time::Duration;
 
 use bytes::Bytes;
 use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::future::FutureExt;
 use ts_control_serde::{MapRequest, MapResponse, PingRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use ts_packet::PacketMut;
@@ -102,26 +104,40 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
 }
 
+/// The longest the netmap stream may go without a complete message from control, which sends a
+/// keepalive every minute. A connection that died without a close or a reset would otherwise stay
+/// "open" for good: this node writes to it too rarely for TCP to notice. The Go client uses the
+/// same limit (`watchdogTimeout`).
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Read one length-prefixed netmap message.
+async fn read_message(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Result<PacketMut> {
+    let msg_len = reader.read_u32_le().await.inspect_err(|e| {
+        tracing::error!(error = %e, "could not read netmap length");
+    })?;
+
+    let mut buf = PacketMut::new(msg_len as usize);
+    tracing::trace!(?msg_len, "reading netmap");
+
+    reader.read_exact(buf.as_mut()).await.inspect_err(|e| {
+        tracing::error!(error = %e, "could not read netmap");
+    })?;
+
+    Ok(buf)
+}
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
+///
+/// The stream ends when `reader` fails, or when no message arrives within [`READ_TIMEOUT`].
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     futures_util::stream::unfold(reader, async |mut reader| {
-        let msg_len = reader
-            .read_u32_le()
+        let buf = read_message(&mut reader)
+            .timeout(READ_TIMEOUT)
             .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "could not read netmap length");
+            .inspect_err(|_| {
+                tracing::error!(limit = ?READ_TIMEOUT, "control server went silent");
             })
-            .ok()?;
-
-        let mut buf = PacketMut::new(msg_len as usize);
-        tracing::trace!(?msg_len, "reading netmap");
-
-        reader
-            .read_exact(buf.as_mut())
-            .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "could not read netmap");
-            })
+            .ok()?
             .ok()?;
 
         let map_response: MapResponse = serde_json::from_slice(buf.as_ref())
@@ -130,7 +146,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
             })
             .ok()?;
 
-        tracing::trace!(?msg_len, ?map_response);
+        tracing::trace!(msg_len = buf.as_ref().len(), ?map_response);
 
         let packetfilter = packet_filter(&map_response);
 
@@ -266,7 +282,7 @@ pub async fn send_map_request(
         "sending map request"
     );
 
-    let resp = http2_conn.post(url, None, Bytes::from(body).into()).await?;
+    let resp = super::answered(http2_conn.post(url, None, Bytes::from(body).into())).await?;
 
     let status = resp.status();
     tracing::trace!(?status, "received map response");
@@ -280,4 +296,37 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt;
+    use tokio::{
+        io::{AsyncWriteExt, duplex},
+        time::{Instant, sleep},
+    };
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_ends_when_control_goes_silent() {
+        let (client, mut server) = duplex(1024);
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                sleep(Duration::from_secs(60)).await;
+                let msg = br#"{"KeepAlive":true}"#;
+                server.write_u32_le(msg.len() as u32).await.unwrap();
+                server.write_all(msg).await.unwrap();
+            }
+            // Still open, and nothing more arrives.
+            core::future::pending::<()>().await;
+        });
+
+        let start = Instant::now();
+        let updates = map_stream(client).count().await;
+
+        assert_eq!(updates, 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(180) + READ_TIMEOUT);
+        assert!(!server.is_finished());
+    }
 }
