@@ -8,7 +8,7 @@ use ts_time::{Handle, Scheduler, TimeRange};
 
 use crate::{
     config::{PeerConfig, PeerId},
-    handshake::{Handshake, ReceivedHandshake, TimeoutError},
+    handshake::{HANDSHAKE_RETRY_TIMEOUT, Handshake, ReceivedHandshake, TimeoutError},
     ids::IdMap,
     macs::MACReceiver,
     messages::{HandshakeResponse, Message, MessageMut, SessionId},
@@ -23,6 +23,13 @@ use crate::{
 /// See: WireGuard spec, section 6.5
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// If a peer has sent nothing for this long after an endpoint sent it data, the endpoint starts a
+/// new handshake. A live peer answers within `KEEPALIVE_TIMEOUT`, if only with a keepalive, so its
+/// silence means it lost the session: it restarted, or it is gone.
+/// See: WireGuard spec, section 6.5
+const UNANSWERED_TIMEOUT: Duration =
+    Duration::from_secs(KEEPALIVE_TIMEOUT.as_secs() + HANDSHAKE_RETRY_TIMEOUT.as_secs());
+
 struct Peer {
     config: PeerConfig,
     session: Session,
@@ -30,6 +37,8 @@ struct Peer {
     queue: Queue,
     keepalive: Option<Handle<Event>>,
     send_another_keepalive: bool,
+    /// When the first data packet was sent that the peer has sent nothing since.
+    unanswered_since: Option<Instant>,
 }
 
 impl From<PeerConfig> for Peer {
@@ -43,6 +52,7 @@ impl From<PeerConfig> for Peer {
             keepalive: None,
             queue: Default::default(),
             send_another_keepalive: false,
+            unanswered_since: None,
         }
     }
 }
@@ -71,6 +81,7 @@ impl Peer {
             Ok(_) => {
                 tracing::trace!("enqueueing packets to peer");
                 out.queue_to_peer(self.config.id, packets);
+                self.unanswered_since.get_or_insert(now);
             }
             Err(_) => {
                 self.queue.append(packets);
@@ -136,6 +147,7 @@ impl Peer {
             return;
         };
 
+        self.unanswered_since = None;
         self.session
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
@@ -160,6 +172,7 @@ impl Peer {
         if let Some(recv) = self.session.get_recv(session_id, now) {
             let packets = recv.decrypt(packets);
             if !packets.is_empty() {
+                self.unanswered_since = None;
                 out.queue_to_local(self.config.id, packets);
                 self.schedule_keepalive(&mut endpoint.scheduler, now);
                 self.maybe_start_handshake(endpoint, now, out);
@@ -177,6 +190,7 @@ impl Peer {
             return;
         };
 
+        self.unanswered_since = None;
         out.queue_to_local(self.config.id, packets);
         self.schedule_keepalive(&mut endpoint.scheduler, now);
 
@@ -230,13 +244,15 @@ impl Peer {
         now: Instant,
         out: &mut EventResult,
     ) {
+        // The event that called this is spent. Kept, it would stop every later keepalive.
+        self.keepalive = None;
+
         let Some(packet) = self.session.send_keepalive(now) else {
             tracing::trace!("send keepalive: session expired, skipping");
+            self.send_another_keepalive = false;
             return;
         };
         out.queue_to_peer(self.config.id, [packet]);
-
-        self.keepalive = None;
 
         if self.send_another_keepalive {
             self.schedule_keepalive(&mut endpoint.scheduler, now);
@@ -273,7 +289,10 @@ impl Peer {
             return;
         }
 
-        if !self.session.needs_rotation(now) {
+        let unanswered = self
+            .unanswered_since
+            .is_some_and(|since| now.duration_since(since) >= UNANSWERED_TIMEOUT);
+        if !unanswered && !self.session.needs_rotation(now) {
             tracing::trace!("session does not need new handshake");
             return;
         }
@@ -342,6 +361,9 @@ impl Endpoint {
     /// Insert a peer if it doesn't exist, otherwise update the peer with the given `cfg.id`
     /// with the given config.
     ///
+    /// A new key starts the peer afresh: its session, and the MACs of its handshakes, are made
+    /// from the key.
+    ///
     /// Returns the old [`PeerConfig`] if there was one.
     ///
     /// # Panics
@@ -350,12 +372,13 @@ impl Endpoint {
     /// for a different [`PeerId`].
     pub fn upsert_peer(&mut self, mut cfg: PeerConfig) -> Option<PeerConfig> {
         match self.peers.get_mut(&cfg.id) {
-            Some(peer) => {
-                if peer.config.key != cfg.key {
-                    self.state.ids.remove_peer(&peer.config.key);
-                    self.state.ids.add_peer(cfg.id, &cfg.key);
-                }
+            Some(peer) if peer.config.key != cfg.key => {
+                self.state.ids.remove_peer(&peer.config.key);
+                self.state.ids.add_peer(cfg.id, &cfg.key);
 
+                Some(core::mem::replace(peer, Peer::from(cfg)).config)
+            }
+            Some(peer) => {
                 core::mem::swap(&mut peer.config, &mut cfg);
                 Some(cfg)
             }
@@ -1051,6 +1074,63 @@ mod tests {
         assert_no_packets(&p.b_to_a);
         // B never receives packet(1), it was dropped when the first handshake failed.
         p.assert_received_at_b([packet(2)]);
+    }
+
+    /// A peer that restarts loses its session. Data sent on it is never answered, so the endpoint
+    /// makes a new one, long before the old one is due for rotation.
+    #[test]
+    fn restarted_peer_gets_a_new_session() {
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        let key_a = p.a.state.my_key.clone();
+        let key_b = p.b.state.my_key.clone();
+        let psk = p.a.peers[&PeerId(1)].config.psk;
+
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        p.assert_received_at_b([packet(1)]);
+
+        p.b = Endpoint::new(key_b);
+        p.b.upsert_peer(PeerConfig::new(PeerId(1), key_a.public, psk));
+
+        for at in [1, 10, 15] {
+            p.send_from_a(t.at(at), [packet(2)]);
+            p.assert_a_to_b([PacketMatcher::TransportData]);
+            p.recv_at_b(t.at(at));
+            assert_no_packets(&p.b_to_a);
+        }
+        p.send_from_a(t.at(16), [packet(3)]);
+        p.assert_a_to_b([
+            PacketMatcher::TransportData,
+            PacketMatcher::HandshakeInitiation,
+        ]);
+        p.recv_at_b(t.at(16));
+        p.recv_at_a(t.at(16));
+        p.send_from_a(t.at(17), [packet(4)]);
+        p.recv_at_b(t.at(17));
+        p.assert_received_at_b([packet(4)]);
+    }
+
+    /// A peer that signs in again keeps its id and gets a new key.
+    #[test]
+    fn peer_with_a_new_key_is_reached() {
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        let key_a = p.a.state.my_key.clone();
+        let key_b = NodeKeyPair::random();
+        let psk = p.a.peers[&PeerId(1)].config.psk;
+
+        p.b = Endpoint::new(key_b.clone());
+        p.b.upsert_peer(PeerConfig::new(PeerId(1), key_a.public, psk));
+        p.a.upsert_peer(PeerConfig::new(PeerId(1), key_b.public, psk));
+
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        p.assert_received_at_b([packet(1)]);
     }
 
     #[test]

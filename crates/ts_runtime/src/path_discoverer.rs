@@ -126,7 +126,7 @@ impl Message<ActivePeers> for PathDiscoverer {
         let mut any_deleted = false;
         for to_delete in self.active_peers.difference(&msg) {
             // deletions are handled by the PeerPds themselves
-            any_deleted = any_deleted || self.best_paths.remove(to_delete).is_some();
+            any_deleted |= self.best_paths.remove(to_delete).is_some();
         }
 
         if any_deleted {
@@ -164,6 +164,10 @@ impl Message<PeerBestPath> for PathDiscoverer {
 type TxId = [u8; 12];
 
 const PROBE_PERIOD: Duration = Duration::from_millis(5_000);
+
+/// How many rounds of probes in a row may go unanswered before the best path is withdrawn and the
+/// peer is reached over DERP again. More than one, so that a lost ping does not move its traffic.
+const MAX_UNANSWERED_ROUNDS: u32 = 2;
 
 /// Duration after which peers' "seen endpoints" are cleaned up if they haven't sent traffic.
 const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
@@ -209,9 +213,8 @@ struct PeerPd {
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
     /// from timed out probes.
     tx_lookup: HashMap<TxId, DynEndpoint>,
-    /// Map holding the previous probe latencies for each endpoint (i.e. from the last probe
-    /// generation). This is used to decide a latency while the next probe is in-flight.
-    previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
+    /// Rounds of probes in a row that no endpoint answered.
+    unanswered_rounds: u32,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
@@ -247,6 +250,42 @@ impl PeerPd {
         smol_str::format_smolstr!("peerpd_{}", peer_id.0)
     }
 
+    /// Ends the current round of probes: publishes the path that answered fastest, or withdraws the
+    /// best path once [`MAX_UNANSWERED_ROUNDS`] rounds went unanswered. A peer that moved or
+    /// restarted may be out of reach at the path it had, and only DERP finds it then.
+    async fn finish_round(&mut self) {
+        self.tx_lookup.clear();
+
+        let best = self
+            .current_probes
+            .drain()
+            .filter_map(|(ep, state)| match state {
+                ProbeState::Success { latency, transport } => Some((latency, transport, ep)),
+                ProbeState::InFlight { .. } => {
+                    tracing::trace!(?ep, "probe did not succeed before the round ended");
+                    None
+                }
+            })
+            .min_by_key(|(latency, ..)| *latency);
+
+        if best.is_some() {
+            self.unanswered_rounds = 0;
+        } else {
+            self.unanswered_rounds = self.unanswered_rounds.saturating_add(1);
+            if self.unanswered_rounds != MAX_UNANSWERED_ROUNDS {
+                return;
+            }
+        }
+
+        self.env
+            .publish_noretain(PeerBestPath {
+                peer: self.peer_id,
+                ep: best.map(|(_latency, transport, ep)| (transport, ep)),
+            })
+            .await
+            .unwrap();
+    }
+
     async fn start_probes(&mut self) {
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
@@ -264,37 +303,6 @@ impl PeerPd {
         }
 
         self.started_probing = true;
-
-        self.tx_lookup.clear();
-        self.previous_probe_latencies.clear();
-
-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
-
-        for (ep, state) in self.current_probes.drain() {
-            let ProbeState::Success { latency, transport } = state else {
-                tracing::trace!(?ep, "probe did not succeed before next start_probe");
-                continue;
-            };
-
-            tracing::trace!(?ep, ?latency, "valid latency");
-            self.previous_probe_latencies
-                .insert((transport, ep), latency);
-        }
-
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
-            let best = self
-                .previous_probe_latencies
-                .iter()
-                .min_by_key(|&(_, dur)| dur);
-
-            self.env
-                .publish_noretain(PeerBestPath {
-                    peer: self.peer_id,
-                    ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
-                })
-                .await
-                .unwrap();
-        }
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
@@ -441,7 +449,7 @@ impl kameo::Actor for PeerPd {
             env,
             peer_id,
             started_probing: false,
-            previous_probe_latencies: Default::default(),
+            unanswered_rounds: 0,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -459,6 +467,7 @@ impl Message<ScheduleProbe> for PeerPd {
 
     async fn handle(&mut self, _: ScheduleProbe, _: &mut Context<Self, Self::Reply>) {
         self.gc_seen_endpoints();
+        self.finish_round().await;
         self.start_probes().await;
     }
 }
