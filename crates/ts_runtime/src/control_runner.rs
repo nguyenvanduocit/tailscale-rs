@@ -9,7 +9,7 @@ use std::{
 
 use futures::StreamExt;
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, Spawn, WeakActorRef},
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
@@ -92,16 +92,18 @@ pub struct Params {
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
 
-    /// Control dials that failed in a row, shared by every restart of this actor.
-    pub(crate) dial_failures: Arc<AtomicU32>,
+    /// Attempts to connect since control last sent a netmap update, shared by every restart of
+    /// this actor.
+    pub(crate) failed_attempts: Arc<AtomicU32>,
 }
 
-/// How long a failed dial waits before the actor stops and its supervisor restarts it: 2s,
-/// doubling per failure in a row, up to 30s. Without it an offline machine burns the
-/// supervisor's restart limit (5 in 5s) in milliseconds and the runtime never reaches control
-/// again; with it at most 3 restarts land inside any 5s window.
-fn dial_backoff(failures: u32) -> Duration {
-    Duration::from_secs((2u64 << failures.min(4)).min(30))
+/// How long to wait before connecting again after `failed` attempts in a row: 2s, doubling, up to
+/// 30s. Attempts that reach control and fail after it count too: they restart the actor, and
+/// without a wait they would burn its supervisor's restart limit (5 in 5s), after which the
+/// runtime never reaches control again.
+fn retry_backoff(failed: u32) -> Option<Duration> {
+    let doublings = failed.checked_sub(1)?;
+    Some(Duration::from_secs((2u64 << doublings.min(4)).min(30)))
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("control");
@@ -116,6 +118,9 @@ pub enum ControlRunnerError {
     Crate(#[from] crate::Error),
 }
 
+/// Control answered a dial.
+struct Connected;
+
 #[derive(Clone)]
 struct AuthRequired(url::Url);
 
@@ -126,99 +131,17 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        // This actor reads no message until it reaches control, which can take hours, and the bus
-        // waits for every subscriber. A subscription left by the start before this one would fill
-        // the mailbox, stop the bus, and with it this start, which subscribes again below.
-        params.env.unsubscribe::<direct::NewEndpoints>(&slf).await?;
-
-        let dialed = params
-            .env
-            .ask::<DialerActor, _>(
-                None,
-                DialNext {
-                    url: params.config.server_url.clone(),
-                },
-                true,
-            )
-            .await;
-        let client = match dialed {
-            Ok(client) => {
-                params.dial_failures.store(0, Ordering::Relaxed);
-                client
-            }
-            Err(e) => {
-                let wait = dial_backoff(params.dial_failures.fetch_add(1, Ordering::Relaxed));
-                tracing::warn!(error = %e, retry_in = ?wait, "control server unreachable");
-                tokio::time::sleep(wait).await;
-                return Err(e.into());
-            }
-        };
-
+        // Reaching control can take hours on a machine that is offline. The task does it, so that
+        // this actor keeps reading its messages meanwhile.
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
-            let client = client.clone();
             let params = params.clone();
 
-            move || {
-                let aref = aref.clone();
-                let client = client.clone();
-                let params = params.clone();
-
-                async move {
-                    let mut followup = None;
-
-                    loop {
-                        let result = ts_control::register(
-                            &params.config,
-                            &params.config.server_url,
-                            params.auth_key.as_deref(),
-                            followup,
-                            &params.env.keys,
-                            &client,
-                        )
-                        .await;
-
-                        if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
-                            tracing::warn!(auth_url = %u, "machine not authorized");
-                            followup = Some(u.clone());
-
-                            let Some(aref) = aref.upgrade() else {
-                                // if the control runner is dead, we should die shortly, no reason
-                                // to keep running.
-                                return;
-                            };
-
-                            if let Err(e) = aref.tell(AuthRequired(u)).await {
-                                tracing::error!(error = %e, "failed to tell control runner required auth");
-                            }
-
-                            continue;
-                        }
-
-                        let Some(aref) = aref.upgrade() else {
-                            return;
-                        };
-                        drop(aref.tell(RegisterResult(result.map(|_| client))).await);
-
-                        break;
-                    }
-                }
-            }
+            move || connect(params.clone(), aref.clone())
         })
         .restart_policy(RestartPolicy::Transient)
         .spawn()
         .await;
-
-        params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
-        params
-            .env
-            .subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
-
-        DerpLatencyMeasurer::supervise(&slf, params.env.clone())
-            .spawn()
-            .await;
-
-        params.env.register(None, &slf).await?;
 
         Ok(Self {
             state: RegState::NotRegistered {
@@ -229,6 +152,71 @@ impl kameo::Actor for ControlRunner {
             self_node: None,
             pending_node_requests: Default::default(),
         })
+    }
+}
+
+/// Dial control until it answers, then register this node with it, and tell `runner` of each.
+async fn connect(params: Params, runner: WeakActorRef<ControlRunner>) {
+    let client = loop {
+        let failed = params.failed_attempts.fetch_add(1, Ordering::Relaxed);
+        if let Some(wait) = retry_backoff(failed) {
+            tokio::time::sleep(wait).await;
+        }
+
+        let url = params.config.server_url.clone();
+        match params
+            .env
+            .ask::<DialerActor, _>(None, DialNext { url }, true)
+            .await
+        {
+            Ok(client) => break client,
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in = ?retry_backoff(failed + 1), "control server unreachable");
+            }
+        }
+    };
+
+    let Some(aref) = runner.upgrade() else {
+        return;
+    };
+    if let Err(e) = aref.tell(Connected).await {
+        tracing::error!(error = %e, "failed to tell control runner it is connected");
+        return;
+    }
+    drop(aref);
+
+    let mut followup = None;
+
+    loop {
+        let result = ts_control::register(
+            &params.config,
+            &params.config.server_url,
+            params.auth_key.as_deref(),
+            followup,
+            &params.env.keys,
+            &client,
+        )
+        .await;
+
+        // If the control runner is dead, we should die shortly, no reason to keep running.
+        let Some(aref) = runner.upgrade() else {
+            return;
+        };
+
+        if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
+            tracing::warn!(auth_url = %u, "machine not authorized");
+            followup = Some(u.clone());
+
+            if let Err(e) = aref.tell(AuthRequired(u)).await {
+                tracing::error!(error = %e, "failed to tell control runner required auth");
+            }
+
+            continue;
+        }
+
+        drop(aref.tell(RegisterResult(result.map(|_| client))).await);
+
+        break;
     }
 }
 
@@ -392,6 +380,35 @@ impl ControlRunner {
     }
 }
 
+impl ControlRunner {
+    /// What needs control to have answered: other actors wait for this one to be in the registry.
+    async fn on_connected(&self, slf: &ActorRef<Self>) -> Result<(), crate::Error> {
+        let env = &self.params.env;
+
+        env.subscribe::<direct::NewEndpoints>(slf).await?;
+        env.subscribe_store::<kv::DerpLatency>(slf, KV_OWNER);
+
+        DerpLatencyMeasurer::supervise(slf, env.clone())
+            .spawn()
+            .await;
+
+        env.register(None, slf).await?;
+
+        Ok(())
+    }
+}
+
+impl Message<Connected> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Connected, ctx: &mut Context<Self, Self::Reply>) {
+        if let Err(e) = self.on_connected(ctx.actor_ref()).await {
+            tracing::error!(error = %e, "starting after control answered");
+            ctx.stop();
+        }
+    }
+}
+
 impl Message<AuthRequired> for ControlRunner {
     type Reply = ();
 
@@ -443,14 +460,23 @@ impl Message<RegisterResult> for ControlRunner {
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
-        let reader = self
+        let result = self
             .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
                 send_map_request(req, &map_url, &conn).await
             })
-            .await
-            .unwrap();
+            .await;
+
+        // The network went away after control took the registration. The restart connects again.
+        let reader = match result {
+            Ok(reader) => reader,
+            Err(e) => {
+                tracing::warn!(error = %e, "requesting the netmap");
+                ctx.stop();
+                return;
+            }
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -486,6 +512,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 return;
             }
         };
+
+        self.params.failed_attempts.store(0, Ordering::Relaxed);
 
         if let RegState::Registered(conn) = &self.state {
             let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
@@ -622,8 +650,8 @@ mod test {
 
     use super::*;
 
-    /// A runner that lost control reads nothing until it reaches it again. It must not hold up the
-    /// bus meanwhile: the bus waits for each subscriber, and the runner needs the bus to start.
+    /// A runner that lost control must not hold up the bus until it reaches it again: the bus waits
+    /// for each subscriber.
     #[tokio::test]
     async fn bus_runs_while_control_is_unreachable() {
         #[derive(Clone)]
@@ -657,7 +685,7 @@ mod test {
             config,
             auth_key: None,
             env: env.clone(),
-            dial_failures: Arc::new(AtomicU32::new(4)),
+            failed_attempts: Arc::new(AtomicU32::new(4)),
         });
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

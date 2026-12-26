@@ -143,15 +143,14 @@ impl kameo::Actor for Runtime {
                 config: config.control_config,
                 auth_key: config.auth_key,
                 env: env.clone(),
-                dial_failures: Default::default(),
+                failed_attempts: Default::default(),
             },
         )
         .spawn()
         .await;
 
-        // Actors we forward messages for. `ControlRunner` is not waited for here: it starts only
-        // once control answers, and this actor restarts it after a failed dial only when its own
-        // start is over. Callers wait for it with `ControlConnected`.
+        // Actors we forward messages for. `ControlRunner` is not waited for here: it registers only
+        // once control answers. Callers wait for it with `ControlConnected`.
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
 
