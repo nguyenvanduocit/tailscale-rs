@@ -272,3 +272,8 @@ name = "tcp_echo"
 [[example]]
 name = "ssh_peer_lookup"
 required-features = ["ssh"]
+
+# kameo 0.21.1 panics in a `From` impl when a forward finds its actor stopped or its mailbox full, which takes
+# down the registry. The fork returns the error. Remove once upstream has it.
+[patch.crates-io]
+kameo = { git = "https://github.com/nguyenvanduocit/kameo", rev = "73bd35bd0ea2ad0f3da7fc0a2e151f298e010564" }

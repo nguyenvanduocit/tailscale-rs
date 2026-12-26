@@ -354,16 +354,20 @@ where
         })
     }
 
+    /// `kameo` asks this only about a tell, and takes an error for a panic of the registry. A tell's sender waits
+    /// for nothing: what cannot be delivered, to an actor that was never there, has stopped or has a full mailbox,
+    /// is dropped. An ask gets the same failure through [`Self::into_value`].
     fn into_any_err(self) -> Option<Box<dyn ReplyError>> {
-        match self {
+        let undelivered = match self {
             Self::Forwarded(res) => res.into_any_err(),
-            Self::ActorDead(m) => {
+            Self::ActorDead(m) | Self::NotFound(m) => {
                 Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
             }
-            Self::NotFound(m) => {
-                Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
-            }
+        };
+        if let Some(error) = undelivered {
+            tracing::debug!(?error, "tell not delivered");
         }
+        None
     }
 
     fn into_value(self) -> Self::Value {
@@ -418,5 +422,58 @@ where
         let result = ctx.try_forward(&aref, msg.message);
 
         RegistryForward::Forwarded(result)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use kameo::actor::Spawn;
+
+    use super::*;
+    use crate::env::Env;
+
+    struct Ping;
+
+    #[derive(kameo::Actor)]
+    struct Target;
+
+    impl Message<Ping> for Target {
+        type Reply = ();
+
+        async fn handle(&mut self, _: Ping, _: &mut Context<Self, Self::Reply>) {}
+    }
+
+    /// A tell has no reply to carry a failure, and `kameo` takes an error left over for a panic of the registry.
+    #[tokio::test]
+    async fn a_tell_that_cannot_be_delivered_leaves_the_registry_running() {
+        let env = Env::new(ts_keys::NodeState::generate());
+
+        // Nothing registered under the name.
+        env.tell::<Target, _>(None, Ping).await.unwrap();
+        assert!(
+            env.lookup_opt::<Target>(None).await.unwrap().is_none(),
+            "never registered"
+        );
+
+        // Stopped, while something still holds its ref.
+        let held = Target::spawn(Target);
+        env.register(None, &held).await.unwrap();
+        held.kill();
+        held.wait_for_shutdown().await;
+        env.tell::<Target, _>(None, Ping).await.unwrap();
+        assert!(
+            env.lookup_opt::<Target>(None).await.is_ok(),
+            "stopped, ref held"
+        );
+        assert!(env.ask::<Target, _>(None, Ping, false).await.is_err());
+
+        // Stopped, and nothing holds its ref.
+        drop(held);
+        env.tell::<Target, _>(None, Ping).await.unwrap();
+        assert!(
+            env.lookup_opt::<Target>(None).await.is_ok(),
+            "stopped, ref dropped"
+        );
+        assert!(env.ask::<Target, _>(None, Ping, false).await.is_err());
     }
 }
