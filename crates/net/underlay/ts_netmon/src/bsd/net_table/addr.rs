@@ -78,13 +78,14 @@ impl Address {
         E: ParseError<I> + FromExternalError<I, ()>,
     {
         sa_hdr().flat_map(|(sa_len, af)| {
-            let (addr_len, read_len) = if af == Af::Unspec && sa_len == 0 {
-                // Special case: normally, sa_len refers to the whole length of the sockaddr structure.
-                // If the af and sa_len are nulled out, the kernel is telling us this is an empty address
-                // entry, so don't interpret sa_len.
+            // Special case: normally, sa_len refers to the whole length of the sockaddr structure.
+            // If sa_len is nulled out, the kernel is telling us this is an empty address entry of
+            // ALIGN bytes, so don't interpret sa_len. It may leave the family in: XNU has been seen
+            // to send sa_len = 0 with AF_INET.
+            let af = if sa_len == 0 { Af::Unspec } else { af };
+
+            let (addr_len, read_len) = if sa_len == 0 {
                 (0, ALIGN - HEADER_LEN)
-            } else if sa_len == 0 {
-                panic!("sa_len = 0 but af = {af:?} (expected {:?})", Af::Unspec)
             } else {
                 // We need to pad based on the length of the full address chunk (including sa_{len,family}).
                 // sa_len gives us that full length directly.
@@ -519,6 +520,8 @@ mod test {
     #[test]
     fn unspec_chunk() {
         assert_parse(&[0, 0, 0, 0], Address::parse(), Some(Address::Unspecified));
+        // An empty entry that still names its family.
+        assert_parse(&[0, 2, 0, 0], Address::parse(), Some(Address::Unspecified));
     }
 
     #[test]

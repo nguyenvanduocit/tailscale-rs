@@ -58,7 +58,18 @@ impl Stunner {
         // Intentionally don't supervise this actor: we're using it as a task that can listen to the
         // bus. We want it to be destroyed when the aref drops (if this function times out in
         // `try_stun`).
-        let _aref = StunRoundtripper::spawn((ep, tx, env));
+        let (txn, buf) = ts_netcheck::stun::new_txn();
+        let aref = StunRoundtripper::spawn((txn, tx, env.clone()));
+        aref.wait_for_startup_result().await.ok()?;
+
+        // Offline, or a server of a family this machine has no route for.
+        if let Err(e) = env
+            .ask::<DirectActor, _>(None, crate::direct::SendStun { buf, ep }, true)
+            .await
+        {
+            tracing::debug!(error = %e, %ep, "sending stun request");
+            return None;
+        }
 
         let (ep, _rxed_inst) = rx.await.ok()?;
         Some(ep)
@@ -187,19 +198,17 @@ struct StunRoundtripper {
 }
 
 impl kameo::Actor for StunRoundtripper {
-    type Args = (SocketAddr, oneshot::Sender<(SocketAddr, Instant)>, Env);
+    type Args = (TransactionId, oneshot::Sender<(SocketAddr, Instant)>, Env);
     type Error = crate::Error;
 
-    async fn on_start((ep, tx, env): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start(
+        (txn, tx, env): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
         env.subscribe::<IncomingStunMsg>(&slf).await?;
 
-        let (tid, buf) = ts_netcheck::stun::new_txn();
-
-        env.ask::<DirectActor, _>(None, crate::direct::SendStun { buf, ep }, true)
-            .await?;
-
         Ok(Self {
-            txn: tid,
+            txn,
             resp: Some(tx),
         })
     }

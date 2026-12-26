@@ -67,18 +67,6 @@ impl Env {
         Ok(())
     }
 
-    pub async fn unsubscribe<M>(&self, slf: &ActorRef<impl Message<M>>) -> Result<(), Error>
-    where
-        M: Clone + Send + 'static,
-    {
-        self.bus
-            .tell(crate::retained_bus::Unregister::<M>::new(slf.id()))
-            .await
-            .with_actor_info(&self.bus)?;
-
-        Ok(())
-    }
-
     pub async fn publish<M>(&self, msg: M) -> Result<(), Error>
     where
         M: Clone + Send + 'static,
@@ -206,14 +194,14 @@ impl Env {
 
             match result {
                 Ok(x) => return Ok(x),
-                Err(e) => match e.unwrap_err() {
-                    SendError::ActorNotRunning(m) if wait => {
-                        msg = m;
-                    }
-                    e => {
-                        return Err(e).with_actor_info(&self.registry);
-                    }
-                },
+                Err(SendError::HandlerError(SendError::ActorNotRunning(m))) if wait => {
+                    msg = m;
+                }
+                Err(SendError::HandlerError(e)) => {
+                    return Err(e).with_actor_info(&self.registry);
+                }
+                // The registry is gone, or the actor stopped before it replied.
+                Err(e) => return Err(e).with_actor_info(&self.registry),
             }
 
             tracing::trace!("in ask: actor not available, wait until register");
@@ -287,3 +275,39 @@ impl Env {
 
 pub type RegForwarded<A, M> =
     ForwardedReply<Forward<A, M>, registry::RegistryForward<M, <A as Message<M>>::Reply>>;
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    struct Ping;
+
+    /// Stops before it replies, as an actor does that dies with a request in hand.
+    #[derive(kameo::Actor)]
+    struct Quits;
+
+    impl Message<Ping> for Quits {
+        type Reply = kameo::reply::DelegatedReply<()>;
+
+        async fn handle(&mut self, _: Ping, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+            let (reply, sender) = ctx.reply_sender();
+            drop(sender);
+            ctx.stop();
+            reply
+        }
+    }
+
+    #[tokio::test]
+    async fn asking_an_actor_or_a_registry_that_stops_is_an_error() {
+        use kameo::actor::Spawn;
+
+        let env = Env::new(ts_keys::NodeState::generate());
+        let quits = Quits::spawn(Quits);
+        env.register(None, &quits).await.unwrap();
+        assert!(env.ask::<Quits, _>(None, Ping, true).await.is_err());
+
+        env.registry.kill();
+        env.registry.wait_for_shutdown().await;
+        assert!(env.ask::<Quits, _>(None, Ping, true).await.is_err());
+    }
+}

@@ -372,20 +372,18 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<UdpRx, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let msg = match msg {
             StreamMessage::Next(msg) => msg.0,
+            // The stream ends after a receive error, and with it all receiving on that socket. The
+            // restart binds new ones.
             StreamMessage::Finished(_) => {
                 tracing::warn!("udp rx stream shut down, closing");
+                ctx.stop();
                 return;
             }
             _ => return,
-        };
-
-        const ACCEPTABLE_ERR: &[io::ErrorKind] = {
-            use io::ErrorKind::*;
-            &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
         };
 
         match msg {
@@ -398,13 +396,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                         .unwrap();
                 }
             }
-            Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
-                tracing::error!(error = %e, "udp receive error");
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "unrecoverable error, die");
-                panic!()
-            }
+            Err(e) => tracing::error!(error = %e, "udp receive error"),
         }
     }
 }
