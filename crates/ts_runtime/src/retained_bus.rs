@@ -251,12 +251,13 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use kameo::actor::{ActorRef, Spawn};
-    use tokio::sync::oneshot;
+    use tokio::sync::{Semaphore, oneshot};
 
     use super::*;
+    use crate::env::Env;
 
     /// Ensure that the downcasts are of the correct types.
     #[test]
@@ -316,5 +317,73 @@ mod test {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    /// The bus waits for a subscriber with a full mailbox. A subscriber that publishes must not wait for the bus in
+    /// turn, or neither moves again and the node hears nothing more from control, STUN or its peers.
+    #[tokio::test]
+    async fn a_busy_subscriber_that_publishes_does_not_stop_the_bus() {
+        #[derive(Clone)]
+        struct Request;
+        #[derive(Clone)]
+        struct Answer;
+
+        /// Publishes an answer to each request, as `Disco` does, but is busy until `free` opens.
+        #[derive(kameo::Actor)]
+        struct Answers {
+            env: Env,
+            free: Arc<Semaphore>,
+        }
+
+        impl Message<Request> for Answers {
+            type Reply = ();
+
+            async fn handle(&mut self, _: Request, _: &mut Context<Self, ()>) {
+                let _free = self.free.acquire().await.unwrap();
+                self.env.publish_noretain(Answer).await.unwrap();
+            }
+        }
+
+        #[derive(kameo::Actor)]
+        struct Counts(usize, Option<oneshot::Sender<()>>);
+
+        impl Message<Answer> for Counts {
+            type Reply = ();
+
+            async fn handle(&mut self, _: Answer, _: &mut Context<Self, ()>) {
+                self.0 -= 1;
+                if self.0 == 0 {
+                    self.1.take().unwrap().send(()).unwrap();
+                }
+            }
+        }
+
+        /// More than the default mailboxes of the subscriber and the bus hold together.
+        const REQUESTS: usize = 200;
+
+        let env = Env::new(ts_keys::NodeState::generate());
+        let free = Arc::new(Semaphore::new(0));
+        let (tx, rx) = oneshot::channel();
+        let answers = Answers::spawn(Answers {
+            env: env.clone(),
+            free: free.clone(),
+        });
+        let counts = Counts::spawn(Counts(REQUESTS, Some(tx)));
+        env.subscribe::<Request>(&answers).await.unwrap();
+        env.subscribe::<Answer>(&counts).await.unwrap();
+
+        let mut requests = tokio::spawn(async move {
+            for _ in 0..REQUESTS {
+                env.publish_noretain(Request).await.unwrap();
+            }
+        });
+        // Either all are published, or every mailbox on the way is full.
+        drop(tokio::time::timeout(Duration::from_millis(200), &mut requests).await);
+        free.add_permits(1);
+
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("the bus and a subscriber wait for each other")
+            .unwrap();
     }
 }

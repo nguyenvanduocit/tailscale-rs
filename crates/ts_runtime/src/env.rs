@@ -5,6 +5,7 @@ use kameo::{
     Reply,
     actor::{ActorRef, Spawn, WeakActorRef},
     error::SendError,
+    mailbox,
     message::{Context, Message},
     reply::ForwardedReply,
 };
@@ -35,7 +36,9 @@ impl Env {
     pub fn new(keys: ts_keys::NodeState) -> Self {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
-            bus: RetainedBus::spawn_default(),
+            // Unbounded, so that publishing never waits. The bus itself waits for a subscriber with a full mailbox,
+            // and most subscribers publish: were both to wait, neither would move again.
+            bus: RetainedBus::spawn_with_mailbox(RetainedBus::default(), mailbox::unbounded()),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
