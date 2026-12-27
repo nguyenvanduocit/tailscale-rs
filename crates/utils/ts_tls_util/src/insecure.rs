@@ -7,7 +7,6 @@ use tokio_rustls::{
     client::TlsStream,
     rustls,
     rustls::{
-        ClientConfig,
         client::danger::ServerCertVerified,
         pki_types::{CertificateDer, UnixTime},
     },
@@ -26,7 +25,8 @@ where
 {
     tracing::warn!(server_name = %server_name.to_str(), "connecting insecure TLS");
 
-    let rustls_config = ClientConfig::builder()
+    let rustls_config = crate::client_config()
+        .map_err(std::io::Error::other)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
         .with_no_client_auth();
