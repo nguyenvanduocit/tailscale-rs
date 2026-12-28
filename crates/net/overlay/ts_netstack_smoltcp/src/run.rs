@@ -60,6 +60,7 @@ pub async fn run(
     loop {
         let now = now();
 
+        netstack.expire_tcp_closes(now);
         let delay = netstack.poll_delay(now);
         let span = tracing::trace_span!("loop", %now, ?delay);
         let cmd_fut = netstack.wait_for_cmd();

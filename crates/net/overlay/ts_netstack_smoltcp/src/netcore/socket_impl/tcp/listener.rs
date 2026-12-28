@@ -9,6 +9,7 @@ use crate::netcore::{
         Error, Response,
         tcp::listen::{Command as TcpListenCommand, Response as TcpListenResponse},
     },
+    socket_impl::tcp::PendingClose,
 };
 
 /// Maximum number of pending TCP closes considered "normal", after which we should log a warning.
@@ -137,6 +138,7 @@ impl Netstack {
                             // CLOSE-WAIT and ESTABLISHED identically. For more information, see
                             // https://www.rfc-editor.org/info/rfc9293/#section-3.6.1.
                             tracing::trace!("half-open socket ready, moving to accept queue");
+                            sock.set_timeout(None);
                             listener.accept_queue.push_back(*half_open);
                             false
                         }
@@ -154,14 +156,16 @@ impl Netstack {
                             // socket in its queues.
                             tracing::trace!("half-open socket moved to LISTEN, closing");
                             sock.close();
-                            self.pending_tcp_closes.push(*half_open);
+                            self.pending_tcp_closes.push(PendingClose::new(*half_open));
                             if self.pending_tcp_closes.len() > WARN_PENDING_CLOSES {
                                 tracing::warn!("large number of pending closes");
                             }
                             false
                         }
                         _ => {
-                            tracing::warn!("half-open socket in unexpected state, dropping");
+                            tracing::warn!("half-open socket in unexpected state, closing");
+                            sock.close();
+                            self.pending_tcp_closes.push(PendingClose::new(*half_open));
                             false
                         }
                     }
@@ -185,7 +189,7 @@ impl Netstack {
                     if !matches!(&state, tcp::State::Established | tcp::State::CloseWait) {
                         tracing::warn!(?state, "accept socket in unexpected state, closing");
                         sock.close();
-                        self.pending_tcp_closes.push(accept);
+                        self.pending_tcp_closes.push(PendingClose::new(accept));
                         if self.pending_tcp_closes.len() > WARN_PENDING_CLOSES {
                             tracing::warn!("large number of pending closes");
                         }
@@ -220,7 +224,8 @@ impl Netstack {
 
                 sock.close();
 
-                self.pending_tcp_closes.push(listener.current_socket_handle);
+                self.pending_tcp_closes
+                    .push(PendingClose::new(listener.current_socket_handle));
 
                 let accept_handles = listener
                     .half_open_queue
@@ -231,7 +236,8 @@ impl Netstack {
                     let sock = self.socket_set.get_mut::<tcp::Socket>(pending_accept);
                     sock.close();
 
-                    self.pending_tcp_closes.push(pending_accept);
+                    self.pending_tcp_closes
+                        .push(PendingClose::new(pending_accept));
                 }
 
                 Response::Ok
@@ -265,6 +271,8 @@ impl Netstack {
 
                 tcp::State::SynReceived => {
                     tracing::trace!("socket pending, not yet established");
+                    // Without a limit, `smoltcp` repeats the `SYN-ACK` to a peer that is gone for good.
+                    sock.set_timeout(Some(self.config.tcp_orphan_timeout.into()));
                     listener
                         .half_open_queue
                         .push_back(listener.current_socket_handle);
@@ -286,7 +294,8 @@ impl Netstack {
                         listening_on = %listener.local_endpoint,
                         "partially-established listening socket reset or closed");
                     sock.close();
-                    self.pending_tcp_closes.push(listener.current_socket_handle);
+                    self.pending_tcp_closes
+                        .push(PendingClose::new(listener.current_socket_handle));
                 }
             }
 

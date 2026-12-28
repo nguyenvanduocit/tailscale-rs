@@ -4,9 +4,11 @@ use smoltcp::socket::tcp;
 
 use crate::netcore;
 
+mod close;
 mod listener;
 mod stream;
 
+pub use close::PendingClose;
 pub use listener::{ListenerHandle, TcpListenerState};
 
 /// A new TCP socket with the configured buffer size and retransmission timeout floor.

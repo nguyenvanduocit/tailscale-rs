@@ -24,6 +24,9 @@ pub struct Config {
     /// On a link that loses packets (Wi-Fi), this floor rather than the RTT estimate decides how
     /// long a lost segment stalls the connection. Keep it well above the peer's delayed-ACK timer.
     pub tcp_min_rto: core::time::Duration,
+    /// How long a TCP socket that no program holds (closed and not finished, or not accepted yet) waits
+    /// for a peer that takes nothing, before it is dropped.
+    pub tcp_orphan_timeout: core::time::Duration,
 
     /// The default size of buffer allocated for each raw socket.
     pub raw_buffer_size: usize,
@@ -45,6 +48,7 @@ impl Default for Config {
 
             tcp_buffer_size: 1024 * 16,
             tcp_min_rto: core::time::Duration::from_secs(1),
+            tcp_orphan_timeout: core::time::Duration::from_secs(60),
 
             raw_buffer_size: 1024 * 4,
             raw_message_count: 32,

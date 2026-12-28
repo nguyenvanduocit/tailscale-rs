@@ -12,7 +12,7 @@ use core::{
 };
 
 use smoltcp::{
-    iface::{PollIngressSingleResult, PollResult, SocketHandle},
+    iface::{PollIngressSingleResult, PollResult},
     wire::{HardwareAddress, IpAddress},
 };
 
@@ -54,7 +54,7 @@ pub struct Netstack {
 
     /// Set of TCP socket handles that are expected to close in the future, held onto for
     /// graceful shutdown.
-    pending_tcp_closes: Vec<SocketHandle>,
+    pending_tcp_closes: Vec<socket_impl::tcp::PendingClose>,
 
     /// Active TCP listeners.
     ///
@@ -112,14 +112,24 @@ impl Netstack {
 
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
-        self.iface.poll_at(now, &self.socket_set)
+        [
+            self.iface.poll_at(now, &self.socket_set),
+            self.next_tcp_close_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Report the amount of time until the netstack should next be polled.
     pub fn poll_delay(&mut self, now: smoltcp::time::Instant) -> Option<core::time::Duration> {
-        self.iface
-            .poll_delay(now, &self.socket_set)
-            .map(|x| x.into())
+        self.poll_at(now).map(|at| {
+            if now < at {
+                (at - now).into()
+            } else {
+                core::time::Duration::ZERO
+            }
+        })
     }
 
     /// Process all commands available in the command queue.
@@ -200,6 +210,13 @@ impl Netstack {
     ) {
         if resp.is_disconnected() && !complete_if_channel_dropped {
             tracing::trace!("caller channel dropped, bail");
+
+            // Nobody waits for this dial any more, and nobody else knows its socket.
+            if let (Command::TcpStream(tcp::stream::Command::Connect { .. }), Some(handle)) =
+                (&command, handle)
+            {
+                self.close_tcp(handle);
+            }
             return;
         }
 
@@ -226,8 +243,15 @@ impl Netstack {
                     tracing::debug!(error = %e, "command error");
                 }
 
-                if let Err(resp) = resp.send(otherwise) {
-                    tracing::debug!(resp = ?resp.0, "response channel closed");
+                if let Err(flume::SendError(resp)) = resp.send(otherwise) {
+                    tracing::debug!(?resp, "response channel closed");
+
+                    // The caller left before it got its connection.
+                    if let Response::TcpStream(tcp::stream::Response::Connected { handle })
+                    | Response::TcpListen(tcp::listen::Response::Accepted { handle, .. }) = resp
+                    {
+                        self.close_tcp(handle);
+                    }
                 }
             }
         }
@@ -267,6 +291,7 @@ impl Netstack {
 
         let mut changed = false;
 
+        self.expire_tcp_closes(now);
         self.pump_waiters();
 
         'outer: loop {

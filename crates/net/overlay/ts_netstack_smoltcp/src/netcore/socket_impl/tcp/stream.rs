@@ -7,6 +7,7 @@ use crate::netcore::{
         Error, Response,
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
     },
+    socket_impl::tcp::PendingClose,
 };
 
 impl Netstack {
@@ -101,34 +102,11 @@ impl Netstack {
             }
 
             TcpStreamCommand::Close => {
-                let handle = handle.unwrap();
-
-                let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
-                sock.close();
-
-                self.pending_tcp_closes.push(handle);
+                self.close_tcp(handle.unwrap());
 
                 Response::Ok
             }
         }
-    }
-
-    /// Drop all TCP sockets that have finished closing.
-    #[tracing::instrument(skip_all)]
-    pub(crate) fn drain_tcp_closes(&mut self) {
-        self.pending_tcp_closes.retain(|&handle| {
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
-            };
-
-            let should_remove = state == tcp::State::Closed;
-            if should_remove {
-                self.socket_set.remove(handle);
-            }
-
-            !should_remove
-        });
     }
 
     fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {
@@ -147,7 +125,7 @@ impl Netstack {
 
             _ => {
                 tracing::warn!("connecting socket was reset or closed");
-                self.pending_tcp_closes.push(handle);
+                self.pending_tcp_closes.push(PendingClose::new(handle));
                 Response::Error(Error::ConnectionReset)
             }
         }
