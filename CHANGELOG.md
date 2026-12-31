@@ -11,6 +11,9 @@ Put changes for the upcoming release here!
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
 - Fixed (ts_derp): derp would panic if network went offline, now propagates up an error.
+- Changed (ts_runtime): a change of the network, or a sleep of the machine, ends the wait before the next derp dial. The
+  node notices both by itself. That wait is 10 s at most, and dials are at least 1 s apart.
+- Added (all): `Device::network_changes`.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

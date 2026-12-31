@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
+    net::IpAddr,
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
@@ -14,13 +15,79 @@ use kameo::{
 use smol_str::ToSmolStr;
 use ts_netmon::{Event, Family, InterfaceId, Netmon};
 
-use crate::env::Env;
+use crate::{direct::is_tailscale, env::Env};
+
+/// How long changes are collected before they count as one. Joining a network takes several: an
+/// address, a route, another address.
+const SETTLE: Duration = Duration::from_millis(500);
 
 pub struct NetmonActor {
     mon: Arc<dyn Netmon>,
     state: State,
     env: Env,
+    /// The networks when they were last looked at; `None` until the first look.
+    networks: Option<Networks>,
+    /// A look at them is on its way.
+    settling: bool,
     _id: Id,
+}
+
+/// What of a [`State`] decides whether connections made on it still work.
+#[derive(Debug, PartialEq, Eq)]
+struct Networks {
+    /// IPv4 addresses, and the /64 networks of IPv6 ones: a machine changes its temporary address
+    /// in the same network several times a day, and connections on the old one live on.
+    addrs: HashSet<IpAddr>,
+    default_route: Option<InterfaceId>,
+}
+
+impl Networks {
+    fn of(state: &State) -> Self {
+        let addrs = state
+            .up_addrs()
+            .map(|(_, net)| net.addr())
+            .filter(|ip| {
+                let nowhere = match ip {
+                    IpAddr::V4(v4) => v4.is_link_local(),
+                    IpAddr::V6(v6) => v6.is_unicast_link_local(),
+                };
+                !(nowhere || ip.is_loopback() || ip.is_unspecified() || is_tailscale(ip))
+            })
+            .map(|ip| match ip {
+                IpAddr::V4(_) => ip,
+                IpAddr::V6(v6) => {
+                    IpAddr::V6(core::net::Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64))
+                }
+            })
+            .collect();
+        Self {
+            addrs,
+            default_route: state.default_route_interface_v4.clone(),
+        }
+    }
+}
+
+/// Look at the networks: their changes had time to arrive.
+struct Settled;
+
+impl Message<Settled> for NetmonActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Settled, _: &mut Context<Self, Self::Reply>) {
+        self.settling = false;
+        let now = Networks::of(&self.state);
+        if self.networks.as_ref() == Some(&now) {
+            return;
+        }
+        // The first look is what the node started with.
+        if self.networks.replace(now).is_none() {
+            return;
+        }
+        tracing::info!("the network changed");
+        if let Err(e) = self.env.network_changed().await {
+            tracing::error!(error = %e, "telling of a network change");
+        }
+    }
 }
 
 /// Map from the unique part of a route to its metric.
@@ -169,6 +236,8 @@ impl Actor for NetmonActor {
                 default_route_interface_v4: None,
                 default_route_interface_v6: None,
             },
+            networks: None,
+            settling: false,
             _id: id,
         })
     }
@@ -180,7 +249,7 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<Vec<io::Result<Event>>, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let events = match msg {
             StreamMessage::Started(_) | StreamMessage::Finished(_) => {
@@ -210,6 +279,18 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
         }
 
         tracing::debug!(n_coalesced_events = events.len(), "netmon mutation");
+
+        if !self.settling {
+            self.settling = true;
+            let slf = ctx.actor_ref().downgrade();
+            tokio::spawn(async move {
+                tokio::time::sleep(SETTLE).await;
+                if let Some(slf) = slf.upgrade() {
+                    // Stopped meanwhile: nobody to look.
+                    let _ = slf.tell(Settled).await;
+                }
+            });
+        }
 
         self.env
             .publish(Arc::new(self.state.clone()))

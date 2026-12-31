@@ -339,12 +339,23 @@ impl Device {
             .map_err(Into::into)
     }
 
-    /// Tells the node the network may have changed: an interface came or went, or the app returned
-    /// from the background. Every relay link is closed and redialed at once, instead of waiting for
-    /// a dead one to time out.
+    /// Tells the node the network may have changed, such as when the app returned from the
+    /// background. Every relay link is closed and redialed at once, instead of waiting for a dead
+    /// one to time out. The node notices by itself that the machine slept, and on macOS, Linux and
+    /// Windows that an address or the default route changed.
     pub async fn network_changed(&self) -> Result<(), Error> {
         self.runtime
             .ask(ts_runtime::NetworkChanged)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// A counter that changes each time the node notices, or is told, that the network changed. A
+    /// program that waits to dial a peer again can go on then.
+    pub async fn network_changes(&self) -> Result<tokio::sync::watch::Receiver<u64>, Error> {
+        self.runtime
+            .ask(ts_runtime::NetworkChanges)
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

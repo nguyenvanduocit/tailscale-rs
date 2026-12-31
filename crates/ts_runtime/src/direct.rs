@@ -228,7 +228,7 @@ const CGNAT_RANGE: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100
 const TS_IP6_ULA: ipnet::Ipv6Net =
     ipnet::Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
 
-fn is_tailscale(ip: &IpAddr) -> bool {
+pub(crate) fn is_tailscale(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => CGNAT_RANGE.contains(v4),
         IpAddr::V6(v6) => TS_IP6_ULA.contains(v6),

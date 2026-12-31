@@ -11,10 +11,11 @@ use kameo::{
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
+use tokio::sync::watch;
 use ts_kv_store::Owner;
 
 use crate::{
-    Error, ErrorKind,
+    Error, ErrorKind, NetworkChanged,
     error::ResultExt,
     kv, registry,
     registry::{ErasedWeakRef, Forward, Registry},
@@ -30,6 +31,9 @@ pub struct Env {
     pub keys: Arc<ts_keys::NodeState>,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
+
+    /// Counts the changes of the network, for programs that wait for one.
+    network_changes: Arc<watch::Sender<u64>>,
 }
 
 impl Env {
@@ -43,7 +47,20 @@ impl Env {
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
             notifier,
+            network_changes: Arc::new(watch::Sender::new(0)),
         }
+    }
+
+    /// Tells every actor, and the program, that the network may have changed.
+    pub async fn network_changed(&self) -> Result<(), Error> {
+        self.publish_noretain(NetworkChanged).await?;
+        self.network_changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Changes with each change of the network from now on.
+    pub fn network_changes(&self) -> watch::Receiver<u64> {
+        self.network_changes.subscribe()
     }
 
     pub fn kv_store(&self) -> &Arc<kv::KvStore> {

@@ -51,7 +51,8 @@ pub struct Uniderp {
 
     home_derp_tx: watch::Sender<bool>,
 
-    /// Bumped on [`NetworkChanged`]; the runner closes its relay link when it sees a new value.
+    /// Bumped on [`NetworkChanged`]; the runner closes its relay link, gives up a dial and ends a
+    /// wait when it sees a new value.
     reset_tx: watch::Sender<u64>,
 
     env: Env,
@@ -236,14 +237,35 @@ struct Runner {
 
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The least time from one dial to the next, however often the network changes.
+    const BETWEEN_DIALS: Duration = Duration::from_secs(1);
+    /// The longest wait after a failed dial. An outage beyond this machine's own router ends
+    /// without a change that the machine sees.
+    const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(mut self) {
         // A normal task exit leaves the region registered without a transport.
         // Retry here so map updates can still cancel the single linked task.
         let mut delay = Duration::from_secs(1);
+        let mut last_dial: Option<Instant> = None;
         while let Some(activity) = self.wait_for_activity().await {
-            let error = match self.connect(activity).await {
+            if let Some(at) = last_dial {
+                tokio::time::sleep_until((at + Self::BETWEEN_DIALS).into()).await;
+            }
+            last_dial = Some(Instant::now());
+            // This dial answers every change up to now. One during it ends it.
+            self.reset_rx.borrow_and_update();
+            let mut changes = self.reset_rx.clone();
+            let connected = tokio::select! {
+                connected = self.connect(activity) => connected,
+                () = changed(&mut changes) => {
+                    tracing::debug!("network changed, dialing derp anew");
+                    delay = Duration::from_secs(1);
+                    continue;
+                }
+            };
+            let error = match connected {
                 Ok(transport) => {
                     let connected = Instant::now();
                     let result = self.run_transport(transport).await;
@@ -259,8 +281,15 @@ impl Runner {
             };
 
             tracing::warn!(%error, ?delay, "retrying derp connection after backoff");
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(30));
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {
+                    delay = (delay * 2).min(Self::LONGEST_WAIT);
+                }
+                () = changed(&mut self.reset_rx) => {
+                    tracing::debug!("network changed, not waiting longer to dial derp");
+                    delay = Duration::from_secs(1);
+                }
+            }
         }
     }
 
@@ -318,8 +347,6 @@ impl Runner {
     ) -> Result<(), ts_derp::Error> {
         let mut last_activity = Instant::now();
         let mut from_dataplane = self.from_dataplane.lock().await;
-        // A change announced before this link was dialed does not concern it.
-        self.reset_rx.borrow_and_update();
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -368,12 +395,19 @@ impl Runner {
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
 
-                _ = self.reset_rx.changed() => {
+                () = changed(&mut self.reset_rx) => {
                     tracing::debug!(parent: &span, "network changed, closing derp conn to redial");
                     return Ok(());
                 },
             }
         }
+    }
+}
+
+/// Resolves on the next change of the network; never once nobody can tell of one.
+async fn changed(changes: &mut watch::Receiver<u64>) {
+    if changes.changed().await.is_err() {
+        core::future::pending().await
     }
 }
 

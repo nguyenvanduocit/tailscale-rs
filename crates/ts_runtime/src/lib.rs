@@ -23,6 +23,7 @@ mod error;
 mod kv;
 mod multiderp;
 mod netmon;
+mod sleep;
 mod netstack_actor;
 mod packetfilter;
 mod path_discoverer;
@@ -104,6 +105,10 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
+        sleep::SleepWatch::supervise(&slf, env.clone())
+            .spawn()
+            .await;
+
         if let Some(mon) = ts_netmon::platform_mon() {
             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
                 .spawn()
@@ -175,9 +180,9 @@ impl kameo::message::Message<ControlConnected> for Runtime {
     }
 }
 
-/// The network may have changed: an interface came or went, or the app returned from the
-/// background. Every relay link is closed and redialed instead of waiting for a dead one to
-/// time out.
+/// The network may have changed: an address or the default route came or went, the machine slept,
+/// or the app returned from the background. Every relay link is closed and redialed instead of
+/// waiting for a dead one to time out, and a redial that waits after a failure goes on at once.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetworkChanged;
 
@@ -186,10 +191,26 @@ impl kameo::message::Message<NetworkChanged> for Runtime {
 
     async fn handle(
         &mut self,
-        msg: NetworkChanged,
+        _: NetworkChanged,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Result<(), Error> {
-        self.env.publish_noretain(msg).await
+        self.env.network_changed().await
+    }
+}
+
+/// Replies with a counter that changes with each [`NetworkChanged`], whoever noticed it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetworkChanges;
+
+impl kameo::message::Message<NetworkChanges> for Runtime {
+    type Reply = Result<tokio::sync::watch::Receiver<u64>, Error>;
+
+    async fn handle(
+        &mut self,
+        _: NetworkChanges,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        Ok(self.env.network_changes())
     }
 }
 
